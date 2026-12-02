@@ -1,3 +1,4 @@
 dependencies:
-  lvgl/lvgl: "~8.3.0"  
-  esp_lvgl_port: "^1"
+  idf: ">=5.0"
+  lvgl/lvgl: "~8.3.0"
+  espressif/esp_lvgl_port: "~1.4.0"
