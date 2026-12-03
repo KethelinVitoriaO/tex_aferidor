@@ -1,253 +1,691 @@
-#include "driver/i2c_master.h"
 #include <stdio.h>
-#include "esp_err.h"
-#include "esp_log.h"
+#include <string.h>
+#include <math.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/event_groups.h"
+#include "esp_system.h"
+#include "esp_wifi.h"
+#include "esp_event.h"
+#include "esp_log.h"
+#include "nvs_flash.h"
+#include "driver/i2c.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_vendor.h"
 #include "esp_lvgl_port.h"
 #include "lvgl.h"
+#include "esp_http_client.h"
+#include "esp_crt_bundle.h"
+#include "web_config.h"
 
-static const char *TAG = "example";
+static const char *TAG = "TEX_AFERIDOR";
 
+// ================= CONFIGURAÇÕES DO USUÁRIO =================
+#define WIFI_SSID "Aferidor_TEX"
+#define WIFI_PASS "12345678"
+#define WHATSAPP_PHONE "5511959721820" // DDI + DDD + Número
+#define WHATSAPP_APIKEY "4876158"      // Chave gerada pelo CallMeBot
 
-//I2C Port Configuration for display
-#define I2C_DISPLAY_BUS_PORT     0
-#define I2C_DISPLAY_SDA          5
-#define I2C_DISPLAY_SCL          4
+// ================= PINAGEM HARDWARE (AM-032) ================
+// Barramento I2C 0 -> Display OLED SSD1306 Soldado na Placa
+#define I2C_OLED_PORT I2C_NUM_0
+#define I2C_OLED_SDA 5
+#define I2C_OLED_SCL 4
+#define OLED_ADDR 0x3C
 
-//I2C Bus Handler and Configuration for display
-i2c_master_bus_handle_t i2c_display_bus = NULL;    
-i2c_master_bus_config_t display_bus_config = 
+// Barramento I2C 1 -> Sensores SMP3011 + BMP280 nos pinos externos
+#define I2C_SENS_PORT I2C_NUM_1
+#define I2C_SENS_SDA 21 // laranja
+#define I2C_SENS_SCL 22 // roxo
+#define SMP3011_ADDR 0x78
+#define BMP280_ADDR 0x76
+
+// ================= LIMITES DE CALIBRAGEM ====================
+#define PRESSAO_GATILHO 0.1f        // Gatilho minimo para iniciar estabilidade/WhatsApp
+#define PRESSAO_ALERTA_GATILHO 0.3f // Destrava alerta no OLED a partir de 0.3 kPa (ideal p/ bexiga)
+#define PRESSAO_REARME_KPA 0.05f
+#define AMOSTRAS_ESTAB 3
+#define DELTA_MAX_KPA 1.5f
+
+// ================= VARIÁVEIS GLOBAIS ========================
+static EventGroupHandle_t s_wifi_event_group;
+#define WIFI_CONNECTED_BIT BIT0
+
+static lv_obj_t *scr_normal = NULL;
+static lv_obj_t *scr_alerta = NULL;
+static lv_obj_t *tela_atual = NULL;
+static lv_obj_t *lbl_kpa = NULL;
+static lv_obj_t *lbl_psi = NULL;
+static lv_obj_t *lbl_atm = NULL;
+static lv_obj_t *lbl_temp = NULL;
+static lv_obj_t *lbl_status = NULL;
+static lv_obj_t *lbl_alerta_tipo = NULL;
+static lv_obj_t *lbl_alerta_val = NULL;
+
+typedef struct
 {
-    .clk_source = I2C_CLK_SRC_DEFAULT,
-    .glitch_ignore_cnt = 7,
-    .i2c_port = I2C_DISPLAY_BUS_PORT,
-    .sda_io_num = I2C_DISPLAY_SDA,
-    .scl_io_num = I2C_DISPLAY_SCL,
-    .flags.enable_internal_pullup = true,
-};
+    uint16_t dig_T1;
+    int16_t dig_T2, dig_T3;
+    uint16_t dig_P1;
+    int16_t dig_P2, dig_P3, dig_P4, dig_P5, dig_P6, dig_P7, dig_P8, dig_P9;
+    int32_t t_fine;
+} bmp280_calib_t;
 
-esp_lcd_panel_io_handle_t io_handle = NULL;
-esp_lcd_panel_io_i2c_config_t io_config = 
+static bmp280_calib_t bmp_cal;
+static float smp3011_offset_kpa = 0.0f;
+static volatile bool whatsapp_enviado = false;
+static volatile bool whatsapp_enviando = false;
+static volatile bool whatsapp_tentativa_feita = false;
+static volatile bool whatsapp_falha = false;
+
+// ================= WI-FI STATION ============================
+static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
 {
-    .dev_addr            = 0x3C,
-    .scl_speed_hz        = 400000,
-    .control_phase_bytes = 1,   // According to SSD1306 datasheet
-    .lcd_cmd_bits        = 8,   // According to SSD1306 datasheet
-    .lcd_param_bits      = 8,   // According to SSD1306 datasheet
-    .dc_bit_offset       = 6,   // According to SSD1306 datasheet
-};
-
-// The pixel number in horizontal and vertical
-#define LCD_H_RES              128
-#define LCD_V_RES              64
-
-
-
-
-//I2C Port Configuration for sensor
-#define I2C_SENSOR_BUS_PORT     1
-#define I2C_SENSOR_SDA          33
-#define I2C_SENSOR_SCL          32
-
-//I2C Bus Handler and Configuration for sensor
-i2c_master_bus_handle_t i2c_sensor_bus = NULL;    
-i2c_master_bus_config_t sensor_bus_config = 
-{
-    .clk_source = I2C_CLK_SRC_DEFAULT,
-    .glitch_ignore_cnt = 7,
-    .i2c_port = I2C_SENSOR_BUS_PORT,
-    .sda_io_num = I2C_SENSOR_SDA,
-    .scl_io_num = I2C_SENSOR_SCL,
-    .flags.enable_internal_pullup = true,
-};
-
-//I2C for SMP3011 Pressure Sensor configuration and handler for sensor
-i2c_master_dev_handle_t i2c_smp3011_handle = NULL;
-i2c_device_config_t i2c_smp3011_config = 
-{
-    .dev_addr_length  = I2C_ADDR_BIT_LEN_7,         /*!< Select the address length of the slave device. */
-    .device_address  = 0x78,                        /*!< I2C device raw address. (The 7/10 bit address without read/write bit) */
-    .scl_speed_hz  = 400000,                        /*!< I2C SCL line frequency. */
-    .scl_wait_us = 1000000,                         /*!< Timeout value. (unit: us). Please note this value should not be so small that it can handle stretch/disturbance properly. If 0 is set, that means use the default reg value*/
-    .flags = 
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START)
     {
-        .disable_ack_check = 0                       /*!< Disable ACK check. If this is set false, that means ack check is enabled, the transaction will be stopped and API returns error when nack is detected. */
+        esp_wifi_connect();
     }
-};
-
-/*
-    PROTOTYPES
-*/
-void displayInit();
-void smp3011Init();
-void smp3011Poll();
-
-
-/*
-    VARIABLES
-*/
-float pressure = 0;
-float temperature = 0;
-
-
-/**
- * @brief Entry point of the application.
- *
- * This function configures the I2C master mode and scans the bus for devices.
- * The bus is configured to use GPIO 5 for SDA and GPIO 4 for SCL, and the
- * clock speed is set to 100000 Hz. The scan starts from address 1 and goes
- * to address 126 (inclusive). If a device is found at an address, a message
- * is printed to the console with the address of the device.
- */
-void app_main() 
-{
-    //------------------------------------------------
-    // I2C Initialization
-    //------------------------------------------------
-    ESP_LOGI(TAG, "Initialize I2C bus");
-    ESP_ERROR_CHECK(i2c_new_master_bus(&sensor_bus_config, &i2c_sensor_bus));
-    ESP_ERROR_CHECK(i2c_new_master_bus(&display_bus_config, &i2c_display_bus));
-        
-    
-    //------------------------------------------------
-    // SMP3011 Initialization
-    //------------------------------------------------    
-    smp3011Init();
-
-    //------------------------------------------------
-    // LVGL
-    //------------------------------------------------
-    displayInit();
-    
-    //------------------------------------------------
-    // Create a Label
-    //------------------------------------------------
-    lvgl_port_lock(portMAX_DELAY);
-    lv_obj_t *scr = lv_disp_get_scr_act(NULL);
-        
-    lv_obj_t *lblPressure = lv_label_create(scr);    
-    lv_label_set_text_fmt(lblPressure, "P: %5.1f", pressure);    
-    lv_obj_set_width(lblPressure, LCD_H_RES);
-    lv_obj_align(lblPressure, LV_ALIGN_TOP_MID, 0, 0);    
-    lv_obj_set_y(lblPressure, 0);
-
-
-    lv_obj_t *lblTemperature = lv_label_create(scr);    
-    lv_label_set_text_fmt(lblTemperature, "T: %3.0f", temperature);    
-    lv_obj_set_width(lblTemperature, LCD_H_RES);
-    lv_obj_align(lblTemperature, LV_ALIGN_TOP_MID, 0, 0);    
-    lv_obj_set_y(lblTemperature, 16);
-
-    lvgl_port_unlock();
-
-    while(1)
+    else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED)
     {
-        smp3011Poll(); 
-        vTaskDelay(100/portTICK_PERIOD_MS);
-
-        lvgl_port_lock(portMAX_DELAY);        
-        lv_label_set_text_fmt(lblPressure, "P: %5.1f kPa", pressure);    
-        lv_label_set_text_fmt(lblTemperature, "T: %3.0f oC", temperature);    
-        lvgl_port_unlock();
-    }    
-}
-
-void smp3011Init()
-{
-    i2c_master_bus_add_device(i2c_sensor_bus, &i2c_smp3011_config, &i2c_smp3011_handle);    
-    
-    uint8_t PressSensorCommand = 0xAC;  //Comando para iniciar conversor ADC
-    i2c_master_transmit(i2c_smp3011_handle, (uint8_t *)(&PressSensorCommand), 1, 20); 
-}
-
-void smp3011Poll()
-{
-    uint8_t PressSensorBuffer[6];
-    i2c_master_receive(i2c_smp3011_handle, (uint8_t *)(&PressSensorBuffer), sizeof(PressSensorBuffer), 20);
-
-    if((PressSensorBuffer[0]&0x20) == 0)   //Bit5 do status está em 0 significa que a conversão está pronta
-    {              
-        printf("Raw Data: %02X %02X %02X %02X %02X %02X\n", PressSensorBuffer[0], PressSensorBuffer[1], PressSensorBuffer[2], PressSensorBuffer[3], PressSensorBuffer[4], PressSensorBuffer[5]);
-        
-        uint8_t PressSensorCommand = 0xAC;  //Comando para iniciar conversor ADC
-        i2c_master_transmit(i2c_smp3011_handle, (uint8_t *)(&PressSensorCommand), 1, 20);            
-
-        float pressurePercentage = (((uint32_t)PressSensorBuffer[1]<<16)|((uint32_t)PressSensorBuffer[2]<<8)|((uint32_t)PressSensorBuffer[3]));        
-        pressurePercentage = (pressurePercentage / 16777215.0f);        
-        pressurePercentage -= 0.15f;
-        pressurePercentage /= 0.7f;
-        pressurePercentage *= 500000.0f;
-
-        float temperaturePercentage = (((uint32_t)PressSensorBuffer[4]<<8)|((uint32_t)PressSensorBuffer[5]));
-        temperaturePercentage /= 65535.0f;        
-        temperaturePercentage = ((150.0f - (-40.0f))*temperaturePercentage) - 40.0f;
-
-        printf("Pressure: %f  Temperature: %f \n", pressurePercentage, temperaturePercentage);
-        
-        pressure = pressurePercentage/1000.0f;
-        temperature = temperaturePercentage;
+        xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+        esp_wifi_connect();
+    }
+    else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP)
+    {
+        ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
+        xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+        ESP_LOGI(TAG, "Wi-Fi conectado! Acesse no navegador: http://" IPSTR, IP2STR(&event->ip_info.ip));
     }
 }
 
-
-void displayInit()
+static void wifi_init_sta(void)
 {
-    //------------------------------------------------
-    // SSD1306 Initialization
-    //------------------------------------------------
-    ESP_LOGI(TAG, "Install panel IO");
+    s_wifi_event_group = xEventGroupCreate();
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_netif_create_default_wifi_sta();
 
-    ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(i2c_display_bus, &io_config, &io_handle));
-    
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
-    ESP_LOGI(TAG, "Install SSD1306 panel driver");
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
+
+    wifi_config_t wifi_config = {
+        .sta = {
+            .ssid = WIFI_SSID,
+            .password = WIFI_PASS,
+        },
+    };
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    ESP_ERROR_CHECK(esp_wifi_start());
+}
+
+// ================= BARRAMENTOS I2C ==========================
+static void i2c_init_all(void)
+{
+    // I2C 0 - OLED
+    i2c_config_t conf0 = {
+        .mode = I2C_MODE_MASTER,
+        .sda_io_num = I2C_OLED_SDA,
+        .scl_io_num = I2C_OLED_SCL,
+        .sda_pullup_en = GPIO_PULLUP_ENABLE,
+        .scl_pullup_en = GPIO_PULLUP_ENABLE,
+        .master.clk_speed = 400000,
+    };
+    ESP_ERROR_CHECK(i2c_param_config(I2C_OLED_PORT, &conf0));
+    ESP_ERROR_CHECK(i2c_driver_install(I2C_OLED_PORT, conf0.mode, 0, 0, 0));
+
+    // I2C 1 - Sensores nos pinos 21 e 22
+    i2c_config_t conf1 = {
+        .mode = I2C_MODE_MASTER,
+        .sda_io_num = I2C_SENS_SDA,
+        .scl_io_num = I2C_SENS_SCL,
+        .sda_pullup_en = GPIO_PULLUP_ENABLE,
+        .scl_pullup_en = GPIO_PULLUP_ENABLE,
+        .master.clk_speed = 10000,
+    };
+    ESP_ERROR_CHECK(i2c_param_config(I2C_SENS_PORT, &conf1));
+    ESP_ERROR_CHECK(i2c_driver_install(I2C_SENS_PORT, conf1.mode, 0, 0, 0));
+}
+
+static void i2c_scanner(void)
+{
+    ESP_LOGI(TAG, "--- INICIANDO SCANNER I2C (SDA=21, SCL=22) ---");
+    int encontrados = 0;
+    for (uint8_t addr = 1; addr < 127; addr++)
+    {
+        i2c_cmd_handle_t cmd = i2c_cmd_link_create();
+        i2c_master_start(cmd);
+        i2c_master_write_byte(cmd, (addr << 1) | I2C_MASTER_WRITE, true);
+        i2c_master_stop(cmd);
+        esp_err_t ret = i2c_master_cmd_begin(I2C_SENS_PORT, cmd, pdMS_TO_TICKS(50));
+        i2c_cmd_link_delete(cmd);
+
+        if (ret == ESP_OK)
+        {
+            ESP_LOGI(TAG, ">>> Dispositivo encontrado em: 0x%02X <<<", addr);
+            encontrados++;
+        }
+    }
+    if (encontrados == 0)
+    {
+        ESP_LOGE(TAG, "NENHUM dispositivo encontrado no I2C 1!");
+    }
+}
+
+// ================= DRIVER BMP280 ============================
+static esp_err_t bmp280_init(void)
+{
+    uint8_t ctrl[2] = {0xF4, 0x27};
+    esp_err_t err = i2c_master_write_to_device(I2C_SENS_PORT, BMP280_ADDR, ctrl, 2, pdMS_TO_TICKS(200));
+    if (err != ESP_OK)
+        return err;
+
+    uint8_t reg = 0x88;
+    uint8_t cal[24];
+    err = i2c_master_write_read_device(I2C_SENS_PORT, BMP280_ADDR, &reg, 1, cal, 24, pdMS_TO_TICKS(200));
+    if (err != ESP_OK)
+        return err;
+
+    bmp_cal.dig_T1 = (cal[1] << 8) | cal[0];
+    bmp_cal.dig_T2 = (cal[3] << 8) | cal[2];
+    bmp_cal.dig_T3 = (cal[5] << 8) | cal[4];
+    bmp_cal.dig_P1 = (cal[7] << 8) | cal[6];
+    bmp_cal.dig_P2 = (cal[9] << 8) | cal[8];
+    bmp_cal.dig_P3 = (cal[11] << 8) | cal[10];
+    bmp_cal.dig_P4 = (cal[13] << 8) | cal[12];
+    bmp_cal.dig_P5 = (cal[15] << 8) | cal[14];
+    bmp_cal.dig_P6 = (cal[17] << 8) | cal[16];
+    bmp_cal.dig_P7 = (cal[19] << 8) | cal[18];
+    bmp_cal.dig_P8 = (cal[21] << 8) | cal[20];
+    bmp_cal.dig_P9 = (cal[23] << 8) | cal[22];
+    return ESP_OK;
+}
+
+static esp_err_t bmp280_read_hpa(float *p_hpa)
+{
+    uint8_t reg = 0xF7;
+    uint8_t data[6];
+    esp_err_t err = i2c_master_write_read_device(I2C_SENS_PORT, BMP280_ADDR, &reg, 1, data, 6, pdMS_TO_TICKS(200));
+    if (err != ESP_OK)
+        return err;
+
+    int32_t adc_P = ((int32_t)data[0] << 12) | ((int32_t)data[1] << 4) | (data[2] >> 4);
+    int32_t adc_T = ((int32_t)data[3] << 12) | ((int32_t)data[4] << 4) | (data[5] >> 4);
+
+    int32_t var1 = ((((adc_T >> 3) - ((int32_t)bmp_cal.dig_T1 << 1))) * ((int32_t)bmp_cal.dig_T2)) >> 11;
+    int32_t var2 = (((((adc_T >> 4) - ((int32_t)bmp_cal.dig_T1)) * ((adc_T >> 4) - ((int32_t)bmp_cal.dig_T1))) >> 12) * ((int32_t)bmp_cal.dig_T3)) >> 14;
+    bmp_cal.t_fine = var1 + var2;
+
+    int64_t p_var1 = ((int64_t)bmp_cal.t_fine) - 128000;
+    int64_t p_var2 = p_var1 * p_var1 * (int64_t)bmp_cal.dig_P6;
+    p_var2 = p_var2 + ((p_var1 * (int64_t)bmp_cal.dig_P5) << 17);
+    p_var2 = p_var2 + (((int64_t)bmp_cal.dig_P4) << 35);
+    p_var1 = ((p_var1 * p_var1 * (int64_t)bmp_cal.dig_P3) >> 8) + ((p_var1 * (int64_t)bmp_cal.dig_P2) << 12);
+    p_var1 = (((((int64_t)1) << 47) + p_var1)) * ((int64_t)bmp_cal.dig_P1) >> 33;
+    if (p_var1 == 0)
+        return ESP_FAIL;
+
+    int64_t p = 1048576 - adc_P;
+    p = (((p << 31) - p_var2) * 3125) / p_var1;
+    p_var1 = (((int64_t)bmp_cal.dig_P9) * (p >> 13) * (p >> 13)) >> 25;
+    p_var2 = (((int64_t)bmp_cal.dig_P8) * p) >> 19;
+    p = ((p + p_var1 + p_var2) >> 8) + (((int64_t)bmp_cal.dig_P7) << 4);
+
+    *p_hpa = ((float)p / 256.0f) / 100.0f;
+    return ESP_OK;
+}
+
+// ================= DRIVER SMP3011 ===========================
+static bool smp3011_measurement_started = false;
+
+static esp_err_t smp3011_read_raw_kpa(float *p_kpa, float *temp_c)
+{
+    uint8_t cmd = 0xAC;
+    uint8_t buf[6] = {0};
+    esp_err_t err = ESP_FAIL;
+
+    if (!smp3011_measurement_started)
+    {
+        for (int tentativa = 0; tentativa < 3; tentativa++)
+        {
+            err = i2c_master_write_to_device(I2C_SENS_PORT, SMP3011_ADDR, &cmd, 1, pdMS_TO_TICKS(200));
+            if (err == ESP_OK)
+                break;
+
+            if (tentativa < 2)
+                vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if (err != ESP_OK)
+        {
+            ESP_LOGW(TAG, "SMP3011 nao confirmou o comando de medicao: %s", esp_err_to_name(err));
+            return err;
+        }
+
+        smp3011_measurement_started = true;
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
+
+    err = i2c_master_read_from_device(I2C_SENS_PORT, SMP3011_ADDR, buf, sizeof(buf), pdMS_TO_TICKS(200));
+    if (err != ESP_OK)
+    {
+        ESP_LOGW(TAG, "SMP3011 nao disponibilizou os dados: %s", esp_err_to_name(err));
+        return err;
+    }
+    if (buf[0] == 0xFF)
+    {
+        smp3011_measurement_started = false;
+        ESP_LOGW(TAG, "SMP3011 retornou status invalido: 0x%02X", buf[0]);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (buf[0] & 0x20)
+        return ESP_ERR_NOT_FINISHED;
+
+    uint32_t raw_p = ((uint32_t)buf[1] << 16) | ((uint32_t)buf[2] << 8) | buf[3];
+    uint16_t raw_t = ((uint16_t)buf[4] << 8) | buf[5];
+
+    float p_pa = ((((float)raw_p / 16777216.0f) - 0.10f) / 0.80f) * 500000.0f;
+    *p_kpa = p_pa / 1000.0f;
+    *temp_c = (((float)raw_t / 65536.0f) * 165.0f) - 40.0f;
+    smp3011_measurement_started = false;
+    return ESP_OK;
+}
+
+// ================= TASK WHATSAPP HTTPS ======================
+typedef struct
+{
+    float kpa;
+    float psi;
+    float temp;
+} laudo_t;
+
+static void url_encode(const char *src, char *dst, size_t max_len)
+{
+    const char *hex = "0123456789ABCDEF";
+    size_t j = 0;
+    for (size_t i = 0; src[i] != ' ' && j + 4 < max_len; i++)
+    {
+        char c = src[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')
+        {
+            dst[j++] = c;
+        }
+        else if (c == ' ')
+        {
+            dst[j++] = '+';
+        }
+        else
+        {
+            dst[j++] = '%';
+            uint8_t uc = (uint8_t)c;
+            dst[j++] = hex[(uc >> 4) & 0x0F];
+            dst[j++] = hex[uc & 0x0F];
+        }
+    }
+    dst[j] = ' ';
+}
+
+static void whatsapp_task(void *pvParameters)
+{
+    laudo_t *dados = (laudo_t *)pvParameters;
+    int status = verificar_status_pressao(dados->kpa);
+    const char *diag = (status < 0) ? "PRESSAO BAIXA" :
+                       (status > 0) ? "PRESSAO ALTA" :
+                                      "CALIBRAGEM OK";
+
+    char msg_raw[200];
+    snprintf(msg_raw, sizeof(msg_raw),
+             "LAUDO AFERIDOR: %.2f kPa (%.2f PSI) | Alvo: %.1f kPa | Temp: %.1f C | Status: %s",
+             dados->kpa, dados->psi, g_pressao_alvo_kpa, dados->temp, diag);
+
+    char msg_enc[400];
+    url_encode(msg_raw, msg_enc, sizeof(msg_enc));
+
+    char url[560];
+    snprintf(url, sizeof(url),
+             "https://api.callmebot.com/whatsapp.php?phone=%s&text=%s&apikey=%s",
+             WHATSAPP_PHONE, msg_enc, WHATSAPP_APIKEY);
+
+    esp_http_client_config_t config = {
+        .url = url,
+        .method = HTTP_METHOD_GET,
+        .timeout_ms = 10000,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+    };
+
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (client == NULL)
+    {
+        ESP_LOGE(TAG, "Falha ao iniciar HTTP client do WhatsApp");
+        whatsapp_falha = true;
+        whatsapp_enviando = false;
+        free(dados);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    esp_err_t err = esp_http_client_perform(client);
+    int status_code = (err == ESP_OK) ? esp_http_client_get_status_code(client) : 0;
+
+    if (err == ESP_OK && status_code >= 200 && status_code < 300)
+    {
+        ESP_LOGI(TAG, "WhatsApp enviado! HTTP Status = %d", status_code);
+        whatsapp_enviado = true;
+        whatsapp_falha = false;
+        whatsapp_enviando = false;
+    }
+    else
+    {
+        ESP_LOGE(TAG, "Falha envio WhatsApp: %s | HTTP=%d", esp_err_to_name(err), status_code);
+        whatsapp_enviado = false;
+        whatsapp_falha = true;
+        whatsapp_enviando = false;
+    }
+
+    esp_http_client_cleanup(client);
+    free(dados);
+    vTaskDelete(NULL);
+}
+
+// ================= INTERFACE GRÁFICA LVGL ===================
+static void ui_init(void)
+{
+    scr_normal = lv_obj_create(NULL);
+    lbl_kpa = lv_label_create(scr_normal);
+    lv_label_set_text(lbl_kpa, "0.0 kPa");
+    lv_obj_align(lbl_kpa, LV_ALIGN_TOP_LEFT, 2, 2);
+    lbl_psi = lv_label_create(scr_normal);
+    lv_label_set_text(lbl_psi, "0.0 PSI");
+    lv_obj_align(lbl_psi, LV_ALIGN_TOP_RIGHT, -2, 2);
+    lbl_temp = lv_label_create(scr_normal);
+    lv_label_set_text(lbl_temp, "Temp: --.- C");
+    lv_obj_align(lbl_temp, LV_ALIGN_LEFT_MID, 2, 0);
+    lbl_atm = lv_label_create(scr_normal);
+    lv_label_set_text(lbl_atm, "Atm: ---- hPa");
+    lv_obj_align(lbl_atm, LV_ALIGN_BOTTOM_LEFT, 2, -14);
+    lbl_status = lv_label_create(scr_normal);
+    lv_label_set_text(lbl_status, "Zerando sensor...");
+    lv_obj_align(lbl_status, LV_ALIGN_BOTTOM_LEFT, 2, 0);
+
+    scr_alerta = lv_obj_create(NULL);
+    static lv_point_t tri_pts[] = {{24, 4}, {4, 42}, {44, 42}, {24, 4}};
+    lv_obj_t *tri = lv_line_create(scr_alerta);
+    lv_line_set_points(tri, tri_pts, 4);
+    lv_obj_set_style_line_width(tri, 2, 0);
+    lv_obj_align(tri, LV_ALIGN_LEFT_MID, 4, 0);
+    lv_obj_t *excl = lv_label_create(scr_alerta);
+    lv_label_set_text(excl, "!");
+    lv_obj_set_pos(excl, 25, 22);
+    lbl_alerta_tipo = lv_label_create(scr_alerta);
+    lv_label_set_text(lbl_alerta_tipo, "PRESSAO ALTA");
+    lv_obj_set_pos(lbl_alerta_tipo, 54, 14);
+    lbl_alerta_val = lv_label_create(scr_alerta);
+    lv_label_set_text(lbl_alerta_val, "0.0 kPa");
+    lv_obj_set_pos(lbl_alerta_val, 54, 34);
+    lv_scr_load(scr_normal);
+    tela_atual = scr_normal;
+}
+
+static void trocar_tela_se_necessario(lv_obj_t *nova_tela)
+{
+    if (tela_atual != nova_tela)
+    {
+        lv_scr_load(nova_tela);
+        tela_atual = nova_tela;
+    }
+}
+
+// ================= APLICAÇÃO PRINCIPAL ======================
+void app_main(void)
+{
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND)
+    {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(ret);
+
+    i2c_init_all();
+    i2c_scanner();
+    wifi_init_sta();
+    web_config_init();
+
+    esp_lcd_panel_io_handle_t io_handle = NULL;
+    esp_lcd_panel_io_i2c_config_t io_config = {
+        .dev_addr = OLED_ADDR,
+        .control_phase_bytes = 1,
+        .lcd_cmd_bits = 8,
+        .lcd_param_bits = 8,
+        .dc_bit_offset = 6,
+    };
+    ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c((esp_lcd_i2c_bus_handle_t)I2C_OLED_PORT, &io_config, &io_handle));
     esp_lcd_panel_handle_t panel_handle = NULL;
-    esp_lcd_panel_dev_config_t panel_config = 
-    {
+    esp_lcd_panel_dev_config_t panel_config = {
         .bits_per_pixel = 1,
         .reset_gpio_num = -1,
     };
-    esp_lcd_panel_ssd1306_config_t ssd1306_config = 
-    {
-        .height = LCD_V_RES,
-    };
-    panel_config.vendor_config = &ssd1306_config;
     ESP_ERROR_CHECK(esp_lcd_new_panel_ssd1306(io_handle, &panel_config, &panel_handle));
     ESP_ERROR_CHECK(esp_lcd_panel_reset(panel_handle));
     ESP_ERROR_CHECK(esp_lcd_panel_init(panel_handle));
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_handle, true));
-    //------------------------------------------------
-    
-    //------------------------------------------------
-    // LVGL Initialization
-    //------------------------------------------------
-    ESP_LOGI(TAG, "Initialize LVGL");
-    const lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
-    lvgl_port_init(&lvgl_cfg);
-
-    const lvgl_port_display_cfg_t disp_cfg = 
-    {
+    lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
+    lvgl_cfg.task_max_sleep_ms = 50;
+    ESP_ERROR_CHECK(lvgl_port_init(&lvgl_cfg));
+    const lvgl_port_display_cfg_t disp_cfg = {
         .io_handle = io_handle,
         .panel_handle = panel_handle,
-        .buffer_size = LCD_H_RES * LCD_V_RES,
-        .double_buffer = true,
-        .hres = LCD_H_RES,
-        .vres = LCD_V_RES,
+        .buffer_size = 128 * 64,
+        .double_buffer = false,
+        .hres = 128,
+        .vres = 64,
         .monochrome = true,
-        .rotation = 
-        {
+        .rotation = {
             .swap_xy = false,
             .mirror_x = false,
             .mirror_y = false,
-        }
-    };
+        }};
     lv_disp_t *disp = lvgl_port_add_disp(&disp_cfg);
-
-    /* Rotation of the screen */
     lv_disp_set_rotation(disp, LV_DISP_ROT_NONE);
-    //------------------------------------------------
+    if (lvgl_port_lock(0))
+    {
+        ui_init();
+        lvgl_port_unlock();
+    }
+    bmp280_init();
+
+    // Tara Automática do SMP3011 na inicialização (10 amostras)
+    float soma_offset = 0.0f;
+    int amostras_ok = 0;
+    for (int tentativa = 0; tentativa < 100 && amostras_ok < 10; tentativa++)
+    {
+        float pt = 0.0f, tt = 0.0f;
+        if (smp3011_read_raw_kpa(&pt, &tt) == ESP_OK)
+        {
+            soma_offset += pt;
+            amostras_ok++;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    if (amostras_ok > 0)
+    {
+        smp3011_offset_kpa = soma_offset / amostras_ok;
+        ESP_LOGI(TAG, "Tara SMP3011 concluida: %.2f kPa", smp3011_offset_kpa);
+        if (amostras_ok < 10)
+        {
+            ESP_LOGW(TAG, "Tara parcial: %d de 10 amostras", amostras_ok);
+        }
+    }
+    else
+    {
+        ESP_LOGW(TAG, "Aviso: SMP3011 nao respondeu durante a tara!");
+    }
+
+    float p_smp_bruta = 0.0f, temp = 0.0f, p_atm_hpa = 925.0f;
+    float ref_kpa = 0.0f;
+    int cont_estavel = 0;
+    int cont_sem_pressao = 0;
+    if (lvgl_port_lock(0))
+    {
+        lv_label_set_text(lbl_status, "Aguarde...");
+        lvgl_port_unlock();
+    }
+
+    while (1)
+    {
+        esp_err_t err_smp = smp3011_read_raw_kpa(&p_smp_bruta, &temp);
+        esp_err_t err_bmp = bmp280_read_hpa(&p_atm_hpa);
+        if (err_smp == ESP_ERR_NOT_FINISHED && err_bmp == ESP_OK)
+        {
+            vTaskDelay(pdMS_TO_TICKS(150));
+            continue;
+        }
+        if (err_smp != ESP_OK || err_bmp != ESP_OK)
+        {
+            ESP_LOGW(TAG, "Erro I2C (SMP=%s | BMP=%s)", esp_err_to_name(err_smp), esp_err_to_name(err_bmp));
+            if (err_bmp != ESP_OK)
+            {
+                bmp280_init();
+            }
+            if (lvgl_port_lock(0))
+            {
+                trocar_tela_se_necessario(scr_normal);
+                lv_label_set_text(lbl_status, "Erro I2C!");
+                lvgl_port_unlock();
+            }
+            vTaskDelay(pdMS_TO_TICKS(250));
+            continue;
+        }
+
+        float p_rel_kpa = p_smp_bruta - smp3011_offset_kpa;
+        if (p_rel_kpa < 0.0f)
+            p_rel_kpa = 0.0f;
+        float p_psi = p_rel_kpa * 0.145038f;
+
+        // Atualiza os valores para o servidor Web em tempo real
+        g_pressao_atual_kpa = p_rel_kpa;
+        g_pressao_atual_psi = p_psi;
+
+        if (p_rel_kpa < PRESSAO_REARME_KPA)
+        {
+            cont_sem_pressao++;
+            cont_estavel = 0;
+            if (cont_sem_pressao >= 3 && !whatsapp_enviando)
+            {
+                whatsapp_enviado = false;
+                whatsapp_tentativa_feita = false;
+                whatsapp_falha = false;
+            }
+        }
+        else
+        {
+            cont_sem_pressao = 0;
+        }
+
+        if (p_rel_kpa < PRESSAO_GATILHO)
+        {
+            cont_estavel = 0;
+        }
+
+        if (!whatsapp_enviado && !whatsapp_tentativa_feita && !whatsapp_enviando && p_rel_kpa >= PRESSAO_GATILHO)
+        {
+            if (cont_estavel == 0 || fabsf(p_rel_kpa - ref_kpa) <= DELTA_MAX_KPA)
+            {
+                if (cont_estavel == 0)
+                    ref_kpa = p_rel_kpa;
+                cont_estavel++;
+            }
+            else
+            {
+                cont_estavel = 0;
+            }
+            EventBits_t bits = xEventGroupGetBits(s_wifi_event_group);
+            if (cont_estavel >= AMOSTRAS_ESTAB && (bits & WIFI_CONNECTED_BIT))
+            {
+                whatsapp_enviando = true;
+                whatsapp_tentativa_feita = true;
+                whatsapp_falha = false;
+                laudo_t *dados = malloc(sizeof(laudo_t));
+                if (dados)
+                {
+                    dados->kpa = p_rel_kpa;
+                    dados->psi = p_psi;
+                    dados->temp = temp;
+                    if (xTaskCreate(whatsapp_task, "whatsapp_task", 8192, dados, 5, NULL) != pdPASS)
+                    {
+                        free(dados);
+                        whatsapp_enviando = false;
+                        whatsapp_falha = true;
+                        ESP_LOGE(TAG, "Nao foi possivel criar task WhatsApp");
+                    }
+                }
+                else
+                {
+                    whatsapp_enviando = false;
+                    whatsapp_falha = true;
+                    ESP_LOGE(TAG, "Falha ao alocar memoria para laudo");
+                }
+            }
+        }
+
+        int status_pressao = verificar_status_pressao(p_rel_kpa);
+
+        if (lvgl_port_lock(0))
+        {
+            char texto_valor[32];
+            if (p_rel_kpa >= PRESSAO_ALERTA_GATILHO && status_pressao != 0)
+            {
+                trocar_tela_se_necessario(scr_alerta);
+                lv_label_set_text(lbl_alerta_tipo, (status_pressao < 0) ? "PRESSAO BAIXA" : "PRESSAO ALTA");
+                snprintf(texto_valor, sizeof(texto_valor), "%.2f kPa", p_rel_kpa);
+                lv_label_set_text(lbl_alerta_val, texto_valor);
+            }
+            else
+            {
+                trocar_tela_se_necessario(scr_normal);
+                snprintf(texto_valor, sizeof(texto_valor), "%.2f kPa", p_rel_kpa);
+                lv_label_set_text(lbl_kpa, texto_valor);
+                snprintf(texto_valor, sizeof(texto_valor), "%.2f PSI", p_psi);
+                lv_label_set_text(lbl_psi, texto_valor);
+                snprintf(texto_valor, sizeof(texto_valor), "Temp: %.1f C", temp);
+                lv_label_set_text(lbl_temp, texto_valor);
+                snprintf(texto_valor, sizeof(texto_valor), "Atm: %.0f hPa", p_atm_hpa);
+                lv_label_set_text(lbl_atm, texto_valor);
+                EventBits_t bits = xEventGroupGetBits(s_wifi_event_group);
+                if (whatsapp_enviado)
+                {
+                    lv_label_set_text(lbl_status, "Laudo Enviado!");
+                }
+                else if (whatsapp_enviando)
+                {
+                    lv_label_set_text(lbl_status, "Enviando...");
+                }
+                else if (whatsapp_falha)
+                {
+                    lv_label_set_text(lbl_status, "Falha WhatsApp!");
+                }
+                else if (!(bits & WIFI_CONNECTED_BIT))
+                {
+                    lv_label_set_text(lbl_status, "Sem Wi-Fi");
+                }
+                else if (p_rel_kpa < PRESSAO_GATILHO)
+                {
+                    lv_label_set_text(lbl_status, "Pronto p/ Aferir");
+                }
+                else
+                {
+                    lv_label_set_text(lbl_status, "Pressao OK!");
+                }
+            }
+            lvgl_port_unlock();
+        }
+        vTaskDelay(pdMS_TO_TICKS(150));
+    }
 }
