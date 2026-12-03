@@ -7,8 +7,8 @@
 static const char *TAG = "SCANNER_I2C";
 
 #define I2C_PORT    I2C_NUM_1
-#define I2C_SDA_PIN 33
-#define I2C_SCL_PIN 32
+#define I2C_SDA_PIN 21
+#define I2C_SCL_PIN 22
 
 void app_main(void) {
     i2c_config_t conf = {

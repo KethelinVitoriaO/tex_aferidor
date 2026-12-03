@@ -22,10 +22,11 @@
   "clangd.arguments": [
     "--background-index",
     "--query-driver=**",
-    "--compile-commands-dir=c:\\Users\\Windows\\Desktop\\Tex_aferidor\\build"
+    "--compile-commands-dir=c:\\Users\\ROSEMEIREROSADEOLIVE\\Desktop\\COISAS VI FACULDADE\\texaferidor\\build"
   ],
   "idf.openOcdConfigs": [
     "interface/ftdi/esp_ftdi.cfg",
     "target/esp32.cfg"
-  ]
+  ],
+  "C_Cpp.errorSquiggles": "disabled"
 }
