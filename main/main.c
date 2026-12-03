@@ -1,3 +1,12 @@
+/*
+ * Programa principal do Aferidor TEX (ESP32).
+ * Lê a pressão do sensor SMP3011, mostra no display OLED e, quando a
+ * leitura estabiliza, envia um laudo por WhatsApp (CallMeBot).
+ * A página web (web_config.c) serve para ajustar o alvo e a tolerância.
+ *
+ * v4: o BMP280 é opcional (sem ele o SMP3011 continua funcionando), o log diz qual sensor falhou
+ * e em quais pinos, e o LVGL não trava mais o processador se o envio de imagem ao OLED falhar.
+ */
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
@@ -25,6 +34,8 @@
 
 static const char *TAG = "TEX_AFERIDOR";
 
+// Constantes do programa: rede Wi-Fi, pinos I2C da placa AM-032 e
+// limites de pressão (os valores atuais são de teste com bexiga).
 // ================= CONFIGURAÇÕES DO USUÁRIO =================
 #define WIFI_SSID "Aferidor_TEX"
 #define WIFI_PASS "12345678"
@@ -32,6 +43,9 @@ static const char *TAG = "TEX_AFERIDOR";
 #define WHATSAPP_APIKEY "4876158"      // Chave gerada pelo CallMeBot
 
 // ================= PINAGEM HARDWARE (AM-032) ================
+// CONFIRA A FIAÇÃO REAL: os pinos abaixo têm que ser onde os fios estão ligados de verdade.
+// (O README e o relatório citam GPIO 33/32 para os sensores; este código usa 21/22.)
+// Na partida, o log mostra estes valores e se cada dispositivo respondeu.
 // Barramento I2C 0 -> Display OLED SSD1306 Soldado na Placa
 #define I2C_OLED_PORT I2C_NUM_0
 #define I2C_OLED_SDA 5
@@ -52,6 +66,8 @@ static const char *TAG = "TEX_AFERIDOR";
 #define AMOSTRAS_ESTAB 3
 #define DELTA_MAX_KPA 1.5f
 
+// Estado compartilhado: bit de "Wi-Fi com IP", telas do OLED, valor da tara
+// e flags do WhatsApp (enviado, enviando, já tentou nesta rodada, falhou).
 // ================= VARIÁVEIS GLOBAIS ========================
 static EventGroupHandle_t s_wifi_event_group;
 #define WIFI_CONNECTED_BIT BIT0
@@ -82,8 +98,13 @@ static volatile bool whatsapp_enviado = false;
 static volatile bool whatsapp_enviando = false;
 static volatile bool whatsapp_tentativa_feita = false;
 static volatile bool whatsapp_falha = false;
+// v4: true quando o BMP280 está respondendo. Sem ele o sistema segue só com o SMP3011.
+static bool bmp280_ok = false;
 
+// Coloca o ESP32 como cliente de uma rede já existente, para ter
+// internet (envio do WhatsApp e página de configuração).
 // ================= WI-FI STATION ============================
+// Se a conexão cair, tenta reconectar na hora; quando ganha IP, marca o Wi-Fi como pronto.
 static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
 {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START)
@@ -127,6 +148,8 @@ static void wifi_init_sta(void)
     ESP_ERROR_CHECK(esp_wifi_start());
 }
 
+// Configura os dois barramentos I2C: um para o OLED (400 kHz) e outro,
+// mais lento (10 kHz), para os sensores SMP3011 e BMP280.
 // ================= BARRAMENTOS I2C ==========================
 static void i2c_init_all(void)
 {
@@ -155,6 +178,8 @@ static void i2c_init_all(void)
     ESP_ERROR_CHECK(i2c_driver_install(I2C_SENS_PORT, conf1.mode, 0, 0, 0));
 }
 
+// Varre o barramento dos sensores e lista no log quem responde.
+// Serve para confirmar se o SMP3011 (0x78) e o BMP280 (0x76) estão ligados.
 static void i2c_scanner(void)
 {
     ESP_LOGI(TAG, "--- INICIANDO SCANNER I2C (SDA=21, SCL=22) ---");
@@ -180,9 +205,38 @@ static void i2c_scanner(void)
     }
 }
 
+// v4: testa se um endereço responde (ACK) no barramento indicado.
+static bool i2c_responde(i2c_port_t porta, uint8_t addr)
+{
+    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
+    i2c_master_start(cmd);
+    i2c_master_write_byte(cmd, (addr << 1) | I2C_MASTER_WRITE, true);
+    i2c_master_stop(cmd);
+    esp_err_t ret = i2c_master_cmd_begin(porta, cmd, pdMS_TO_TICKS(50));
+    i2c_cmd_link_delete(cmd);
+    return ret == ESP_OK;
+}
+
+// v4: resumo de partida no log: pinos configurados e se OLED, SMP3011 e BMP280 respondem.
+// Se algum aparecer como "NAO RESPONDE", o problema é fiação, alimentação ou endereço.
+static void i2c_diagnostico_boot(void)
+{
+    ESP_LOGI(TAG, "I2C0 (OLED): SDA=GPIO%d SCL=GPIO%d 400 kHz | I2C1 (sensores): SDA=GPIO%d SCL=GPIO%d 10 kHz",
+             I2C_OLED_SDA, I2C_OLED_SCL, I2C_SENS_SDA, I2C_SENS_SCL);
+    ESP_LOGI(TAG, "OLED    0x%02X: %s", OLED_ADDR, i2c_responde(I2C_OLED_PORT, OLED_ADDR) ? "OK" : "NAO RESPONDE");
+    ESP_LOGI(TAG, "SMP3011 0x%02X: %s", SMP3011_ADDR, i2c_responde(I2C_SENS_PORT, SMP3011_ADDR) ? "OK" : "NAO RESPONDE");
+    ESP_LOGI(TAG, "BMP280  0x%02X: %s", BMP280_ADDR, i2c_responde(I2C_SENS_PORT, BMP280_ADDR) ? "OK" : "NAO RESPONDE");
+    // Alguns módulos BMP280 usam 0x77 em vez de 0x76 (depende do pino SDO).
+    if (i2c_responde(I2C_SENS_PORT, 0x77))
+        ESP_LOGW(TAG, "Algo respondeu em 0x77: se for o BMP280, ele usa o endereco alternativo (o codigo espera 0x%02X)", BMP280_ADDR);
+}
+
+// Driver do BMP280 (pressão atmosférica). A leitura em hPa só aparece
+// no display; não entra no cálculo da pressão do pneu.
 // ================= DRIVER BMP280 ============================
 static esp_err_t bmp280_init(void)
 {
+    // Liga o modo normal do BMP280 (registrador 0xF4) e lê os coeficientes de fábrica (0x88).
     uint8_t ctrl[2] = {0xF4, 0x27};
     esp_err_t err = i2c_master_write_to_device(I2C_SENS_PORT, BMP280_ADDR, ctrl, 2, pdMS_TO_TICKS(200));
     if (err != ESP_OK)
@@ -209,6 +263,7 @@ static esp_err_t bmp280_init(void)
     return ESP_OK;
 }
 
+// Lê a pressão atmosférica e aplica a fórmula de compensação do datasheet da Bosch.
 static esp_err_t bmp280_read_hpa(float *p_hpa)
 {
     uint8_t reg = 0xF7;
@@ -243,6 +298,8 @@ static esp_err_t bmp280_read_hpa(float *p_hpa)
     return ESP_OK;
 }
 
+// Driver do SMP3011: envia o comando 0xAC, espera a conversão e lê
+// pressão (24 bits) e temperatura (16 bits). Devolve a pressão absoluta, ainda sem a tara.
 // ================= DRIVER SMP3011 ===========================
 static bool smp3011_measurement_started = false;
 
@@ -252,6 +309,7 @@ static esp_err_t smp3011_read_raw_kpa(float *p_kpa, float *temp_c)
     uint8_t buf[6] = {0};
     esp_err_t err = ESP_FAIL;
 
+    // Se ainda não começou: envia o comando 0xAC (até 3 tentativas) e espera 30 ms.
     if (!smp3011_measurement_started)
     {
         for (int tentativa = 0; tentativa < 3; tentativa++)
@@ -279,6 +337,7 @@ static esp_err_t smp3011_read_raw_kpa(float *p_kpa, float *temp_c)
         ESP_LOGW(TAG, "SMP3011 nao disponibilizou os dados: %s", esp_err_to_name(err));
         return err;
     }
+    // Status 0xFF = resposta inválida (reinicia a medição). Bit 0x20 = sensor ainda ocupado.
     if (buf[0] == 0xFF)
     {
         smp3011_measurement_started = false;
@@ -291,13 +350,17 @@ static esp_err_t smp3011_read_raw_kpa(float *p_kpa, float *temp_c)
     uint32_t raw_p = ((uint32_t)buf[1] << 16) | ((uint32_t)buf[2] << 8) | buf[3];
     uint16_t raw_t = ((uint16_t)buf[4] << 8) | buf[5];
 
+    // Converte o valor bruto (0 a 2^24) para kPa na faixa 0–500 kPa (10% a 90% da escala).
     float p_pa = ((((float)raw_p / 16777216.0f) - 0.10f) / 0.80f) * 500000.0f;
     *p_kpa = p_pa / 1000.0f;
+    // Temperatura em °C: (raw / 65536) × 165 − 40.
     *temp_c = (((float)raw_t / 65536.0f) * 165.0f) - 40.0f;
     smp3011_measurement_started = false;
     return ESP_OK;
 }
 
+// Task isolada: monta a mensagem do laudo, envia por HTTPS ao CallMeBot
+// e depois se apaga, para não travar a leitura nem o display.
 // ================= TASK WHATSAPP HTTPS ======================
 typedef struct
 {
@@ -306,6 +369,7 @@ typedef struct
     float temp;
 } laudo_t;
 
+// Codifica o texto do laudo para caber na URL (espaço vira +, os outros sinais viram %XX).
 static void url_encode(const char *src, char *dst, size_t max_len)
 {
     const char *hex = "0123456789ABCDEF";
@@ -353,6 +417,7 @@ static void whatsapp_task(void *pvParameters)
              "https://api.callmebot.com/whatsapp.php?phone=%s&text=%s&apikey=%s",
              WHATSAPP_PHONE, msg_enc, WHATSAPP_APIKEY);
 
+    // Envia um GET HTTPS ao CallMeBot (timeout de 10 s). Código HTTP 2xx conta como sucesso.
     esp_http_client_config_t config = {
         .url = url,
         .method = HTTP_METHOD_GET,
@@ -394,6 +459,7 @@ static void whatsapp_task(void *pvParameters)
     vTaskDelete(NULL);
 }
 
+// Cria as duas telas do OLED: a normal (valores) e a de alerta (pressão alta ou baixa).
 // ================= INTERFACE GRÁFICA LVGL ===================
 static void ui_init(void)
 {
@@ -433,6 +499,7 @@ static void ui_init(void)
     tela_atual = scr_normal;
 }
 
+// Troca a tela do OLED só quando for diferente da atual.
 static void trocar_tela_se_necessario(lv_obj_t *nova_tela)
 {
     if (tela_atual != nova_tela)
@@ -442,6 +509,26 @@ static void trocar_tela_se_necessario(lv_obj_t *nova_tela)
     }
 }
 
+// v4: proteção contra o travamento do watchdog. O LVGL chama esta função quando fica ESPERANDO o fim do envio
+// da imagem ao OLED. Em funcionamento normal isso nunca acontece (o envio por I2C termina dentro do próprio flush).
+// Se acontecer, o envio FALHOU (o OLED não respondeu) e o aviso de "pronto" nunca chegaria: o LVGL ficava num laço
+// sem pausa, ocupando o núcleo até o watchdog disparar. Aqui cedemos a CPU, liberamos o LVGL e registramos no log.
+static void lvgl_wait_cb(lv_disp_drv_t *drv)
+{
+    static TickType_t ultimo_aviso = 0;
+    TickType_t agora = xTaskGetTickCount();
+    if (ultimo_aviso == 0 || (agora - ultimo_aviso) > pdMS_TO_TICKS(2000))
+    {
+        ESP_LOGE(TAG, "OLED nao concluiu o envio da tela (I2C0 SDA=GPIO%d SCL=GPIO%d, addr 0x%02X) - liberando o LVGL",
+                 I2C_OLED_SDA, I2C_OLED_SCL, OLED_ADDR);
+        ultimo_aviso = agora;
+    }
+    lv_disp_flush_ready(drv);
+    vTaskDelay(pdMS_TO_TICKS(20));
+}
+
+// Ponto de entrada: inicia memória, I2C, Wi-Fi, página web e display,
+// faz a tara do sensor e entra no laço de medição.
 // ================= APLICAÇÃO PRINCIPAL ======================
 void app_main(void)
 {
@@ -455,9 +542,11 @@ void app_main(void)
 
     i2c_init_all();
     i2c_scanner();
+    i2c_diagnostico_boot();
     wifi_init_sta();
     web_config_init();
 
+    // Liga o display SSD1306 (128×64) e o LVGL. O lock protege o acesso à tela entre tasks.
     esp_lcd_panel_io_handle_t io_handle = NULL;
     esp_lcd_panel_io_i2c_config_t io_config = {
         .dev_addr = OLED_ADDR,
@@ -494,13 +583,29 @@ void app_main(void)
         }};
     lv_disp_t *disp = lvgl_port_add_disp(&disp_cfg);
     lv_disp_set_rotation(disp, LV_DISP_ROT_NONE);
+    // v4: registra a proteção acima (com o mutex, pois a task do LVGL já está rodando).
+    if (lvgl_port_lock(0))
+    {
+        disp->driver->wait_cb = lvgl_wait_cb;
+        lvgl_port_unlock();
+    }
     if (lvgl_port_lock(0))
     {
         ui_init();
         lvgl_port_unlock();
     }
-    bmp280_init();
+    // v4: o BMP280 é opcional; só registramos se ele respondeu.
+    if (bmp280_init() == ESP_OK)
+    {
+        bmp280_ok = true;
+    }
+    else
+    {
+        ESP_LOGW(TAG, "BMP280 (0x%02X) nao respondeu na partida - o sistema segue so com o SMP3011", BMP280_ADDR);
+    }
 
+    // Com o sistema sem pressão, tira a média de até 10 leituras e usa esse
+    // valor como zero. A pressão mostrada daqui pra frente é a relativa.
     // Tara Automática do SMP3011 na inicialização (10 amostras)
     float soma_offset = 0.0f;
     int amostras_ok = 0;
@@ -532,38 +637,65 @@ void app_main(void)
     float ref_kpa = 0.0f;
     int cont_estavel = 0;
     int cont_sem_pressao = 0;
+    int cont_bmp_erro = 0; // v4: conta falhas seguidas do BMP280 (para limitar o log e as tentativas de religar)
+    int cont_smp_erro = 0; // v4: idem para o SMP3011
     if (lvgl_port_lock(0))
     {
         lv_label_set_text(lbl_status, "Aguarde...");
         lvgl_port_unlock();
     }
 
+    // Laço principal (a cada ~150 ms): lê os sensores, calcula a pressão relativa,
+    // atualiza a página web e o display, e dispara o WhatsApp se a leitura estiver estável.
     while (1)
     {
         esp_err_t err_smp = smp3011_read_raw_kpa(&p_smp_bruta, &temp);
         esp_err_t err_bmp = bmp280_read_hpa(&p_atm_hpa);
-        if (err_smp == ESP_ERR_NOT_FINISHED && err_bmp == ESP_OK)
+        // v4: BMP280 OPCIONAL. Se falhar, só registra e tenta religar de tempos em tempos; a medição de pressão
+        // (SMP3011) continua normalmente. O log diz qual sensor falhou, o erro e os pinos usados.
+        if (err_bmp == ESP_OK)
+        {
+            if (!bmp280_ok)
+                ESP_LOGI(TAG, "BMP280 (0x%02X) respondendo", BMP280_ADDR);
+            bmp280_ok = true;
+            cont_bmp_erro = 0;
+        }
+        else
+        {
+            bmp280_ok = false;
+            if (cont_bmp_erro % 50 == 0) // ~1 aviso a cada 8 s
+                ESP_LOGW(TAG, "BMP280 (0x%02X) falhou: %s (I2C1 SDA=GPIO%d SCL=GPIO%d) - seguindo so com o SMP3011",
+                         BMP280_ADDR, esp_err_to_name(err_bmp), I2C_SENS_SDA, I2C_SENS_SCL);
+            if (cont_bmp_erro % 20 == 0) // tenta religar a cada ~3 s
+                bmp280_init();
+            cont_bmp_erro++;
+        }
+
+        // Sensor ainda medindo: espera e tenta de novo, sem tratar como erro.
+        if (err_smp == ESP_ERR_NOT_FINISHED)
         {
             vTaskDelay(pdMS_TO_TICKS(150));
             continue;
         }
-        if (err_smp != ESP_OK || err_bmp != ESP_OK)
+        // v4: falha do SMP3011 (sensor de pressão): mostra "Erro SMP3011!" no display e tenta de novo.
+        if (err_smp != ESP_OK)
         {
-            ESP_LOGW(TAG, "Erro I2C (SMP=%s | BMP=%s)", esp_err_to_name(err_smp), esp_err_to_name(err_bmp));
-            if (err_bmp != ESP_OK)
-            {
-                bmp280_init();
-            }
+            if (cont_smp_erro % 10 == 0)
+                ESP_LOGW(TAG, "SMP3011 (0x%02X) falhou: %s (I2C1 SDA=GPIO%d SCL=GPIO%d)",
+                         SMP3011_ADDR, esp_err_to_name(err_smp), I2C_SENS_SDA, I2C_SENS_SCL);
+            cont_smp_erro++;
             if (lvgl_port_lock(0))
             {
                 trocar_tela_se_necessario(scr_normal);
-                lv_label_set_text(lbl_status, "Erro I2C!");
+                lv_label_set_text(lbl_status, "Erro SMP3011!");
                 lvgl_port_unlock();
             }
             vTaskDelay(pdMS_TO_TICKS(250));
             continue;
         }
+        cont_smp_erro = 0;
 
+        // Pressão relativa = leitura menos a tara (nunca negativa). PSI = kPa × 0,145038.
         float p_rel_kpa = p_smp_bruta - smp3011_offset_kpa;
         if (p_rel_kpa < 0.0f)
             p_rel_kpa = 0.0f;
@@ -573,6 +705,7 @@ void app_main(void)
         g_pressao_atual_kpa = p_rel_kpa;
         g_pressao_atual_psi = p_psi;
 
+        // Se a pressão voltar a praticamente zero, libera um novo envio de laudo.
         if (p_rel_kpa < PRESSAO_REARME_KPA)
         {
             cont_sem_pressao++;
@@ -589,13 +722,17 @@ void app_main(void)
             cont_sem_pressao = 0;
         }
 
+        // Abaixo do gatilho, a contagem de estabilidade recomeça.
         if (p_rel_kpa < PRESSAO_GATILHO)
         {
             cont_estavel = 0;
         }
 
+        // Quando a pressão fica estável (3 leituras seguidas) e há Wi-Fi,
+        // cria a task que envia o laudo uma única vez.
         if (!whatsapp_enviado && !whatsapp_tentativa_feita && !whatsapp_enviando && p_rel_kpa >= PRESSAO_GATILHO)
         {
+            // A primeira amostra vira referência; as seguintes só contam se variarem no máximo 1,5 kPa.
             if (cont_estavel == 0 || fabsf(p_rel_kpa - ref_kpa) <= DELTA_MAX_KPA)
             {
                 if (cont_estavel == 0)
@@ -635,11 +772,14 @@ void app_main(void)
             }
         }
 
+        // Atualiza o OLED: tela de alerta se estiver fora do alvo, senão a tela normal.
         int status_pressao = verificar_status_pressao(p_rel_kpa);
 
+        // Toma o mutex do LVGL (0 = espera até conseguir) antes de alterar qualquer texto da tela.
         if (lvgl_port_lock(0))
         {
             char texto_valor[32];
+            // Alerta só aparece acima de 0,3 kPa e fora da faixa (pressão ideal ± margem da página web).
             if (p_rel_kpa >= PRESSAO_ALERTA_GATILHO && status_pressao != 0)
             {
                 trocar_tela_se_necessario(scr_alerta);
@@ -656,9 +796,14 @@ void app_main(void)
                 lv_label_set_text(lbl_psi, texto_valor);
                 snprintf(texto_valor, sizeof(texto_valor), "Temp: %.1f C", temp);
                 lv_label_set_text(lbl_temp, texto_valor);
-                snprintf(texto_valor, sizeof(texto_valor), "Atm: %.0f hPa", p_atm_hpa);
+                // v4: sem BMP280 mostra o placeholder em vez de um valor desatualizado.
+                if (bmp280_ok)
+                    snprintf(texto_valor, sizeof(texto_valor), "Atm: %.0f hPa", p_atm_hpa);
+                else
+                    snprintf(texto_valor, sizeof(texto_valor), "Atm: ---- hPa");
                 lv_label_set_text(lbl_atm, texto_valor);
                 EventBits_t bits = xEventGroupGetBits(s_wifi_event_group);
+                // Status no display, nesta ordem: enviado, enviando, falha, sem Wi-Fi, pronto ou OK.
                 if (whatsapp_enviado)
                 {
                     lv_label_set_text(lbl_status, "Laudo Enviado!");
